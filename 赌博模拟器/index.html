@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>赌博模拟器</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #1a0f08; }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+const W = 1280, H = 720; // 设计基准，等比缩放
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// 轮盘格：0 为绿，顺时针 1..36 奇数红、偶数黑
+const NUMBERS = [0,32,15,19,4,21,2,25,17,34,6,27,13,36,11,30,8,23,10,5,24,16,33,1,20,14,31,9,22,18,29,7,28,12,35,3,26];
+const START_ANGLE = -90.5;
+const STEP = 360 / 37;
+const PAYOUT = 1.5; // 猜中返还下注金额的 1.5 倍
+
+const bgm = new Audio('素材/背景音乐.mp3');
+bgm.loop = true;
+bgm.volume = 0.55;
+const spinSfx = new Audio('素材/转盘音效.mp3');
+spinSfx.volume = 0.9;
+
+function playBgm() {
+  if (bgm.paused) bgm.play().catch(() => {});
+}
+function playSpinSfx() {
+  spinSfx.pause();
+  spinSfx.currentTime = 0;
+  spinSfx.play().catch(() => {});
+}
+
+const IMG = {};
+const files = {
+  table: '素材/桌子.png',
+  wheel: '素材/轮盘_带字.png',
+  btn1: '素材/按钮1.png',
+  btn2: '素材/按钮2.png',
+  ui: '素材/ui.png',
+  ball: '素材/轮盘球.png'
+};
+
+// 轮盘：严格按原图 649:609 比例，不拉伸
+const wheel = { x: 28, y: 24, w: 300, h: 300 * (609 / 649) };
+wheel.cx = wheel.x + wheel.w * (326.5 / 649);
+wheel.cy = wheel.y + wheel.h * (304.0 / 609);
+wheel.R = wheel.w * (321.5 / 649);
+wheel.trackR = wheel.R * (244 / 321.5); // 外圈红黑格中线
+
+// 右下角资金框
+const fundBox = { x: 956, y: 606, w: 284, h: 78 };
+
+let VW = W, VH = H, SCALE = 1, OX = 0, OY = 0, DPR = 1;
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  VW = Math.max(1, window.innerWidth);
+  VH = Math.max(1, window.innerHeight);
+  canvas.width = Math.round(VW * DPR);
+  canvas.height = Math.round(VH * DPR);
+  SCALE = Math.min(VW / W, VH / H);
+  OX = (VW - W * SCALE) / 2;
+  OY = (VH - H * SCALE) / 2;
+  // 资金框始终贴合屏幕右下角
+  fundBox.x = (VW - 20 - OX) / SCALE - fundBox.w;
+  fundBox.y = (VH - 20 - OY) / SCALE - fundBox.h;
+}
+window.addEventListener('resize', resize);
+resize();
+
+const state = {
+  mode: 'idle',        // idle | bet | spin | result
+  money: 200,
+  bet: 0,
+  choice: null,
+  selAmount: null,
+  selType: null,
+  spinStart: 0,
+  spinDur: 0,
+  fromAngle: 0,
+  toAngle: 0,
+  ballAngle: START_ANGLE,
+  target: 0,
+  resultText: '',
+  resultSub: '',
+  resultAt: 0,
+  toast: '',
+  toastAt: 0,
+  hover: null
+};
+
+function loadImages() {
+  return Promise.all(Object.keys(files).map(k => new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => { IMG[k] = im; res(); };
+    im.onerror = () => rej(new Error('素材加载失败: ' + files[k]));
+    im.src = files[k];
+  })));
+}
+
+function slotAngle(i) { return START_ANGLE + i * STEP; }
+function slotColor(i) { return i === 0 ? '绿' : (i % 2 === 1 ? '红' : '黑'); }
+
+function drawImageCover(im, x, y, w, h) {
+  const s = Math.max(w / im.width, h / im.height);
+  const sw = w / s, sh = h / s;
+  const sx = (im.width - sw) / 2, sy = (im.height - sh) / 2;
+  ctx.drawImage(im, sx, sy, sw, sh, x, y, w, h);
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function text(str, x, y, size, color, align, weight) {
+  ctx.font = (weight || 'bold') + ' ' + size + 'px "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = color;
+  ctx.textAlign = align || 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(str, x, y);
+}
+
+function btnRect(id) {
+  const r = { x: 0, y: 0, w: 0, h: 0, id: id };
+  buttons.forEach(b => { if (b.id === id) Object.assign(r, b); });
+  return r;
+}
+
+let buttons = [];
+function resetButtons() { buttons = []; }
+function addButton(id, x, y, w, h, onClick) {
+  buttons.push({ id, x, y, w, h, onClick });
+  return buttons[buttons.length - 1];
+}
+
+function inside(p, b) {
+  return p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
+}
+
+function drawButton(b, label, style, selected) {
+  ctx.save();
+  if (selected) {
+    ctx.shadowColor = '#fff27a';
+    ctx.shadowBlur = 16;
+  }
+  if (style === 'yellow') {
+    ctx.drawImage(IMG.btn1, b.x, b.y, b.w, b.h);
+  } else if (style === 'red') {
+    ctx.drawImage(IMG.btn2, b.x, b.y, b.w, b.h);
+  } else if (style === 'black') {
+    ctx.fillStyle = '#141414';
+    roundRect(b.x, b.y, b.w, b.h, 6); ctx.fill();
+  } else if (style === 'crimson') {
+    ctx.fillStyle = '#a8231c';
+    roundRect(b.x, b.y, b.w, b.h, 6); ctx.fill();
+  }
+  ctx.restore();
+
+  ctx.strokeStyle = selected ? '#fff8d0' : 'rgba(40,22,8,0.65)';
+  ctx.lineWidth = selected ? 4 : 2;
+  roundRect(b.x, b.y, b.w, b.h, 6); ctx.stroke();
+
+  const fg = (style === 'black' || style === 'crimson') ? '#fff5e8' : '#2b1608';
+  text(label, b.x + b.w / 2, b.y + b.h / 2, 22, fg, 'center', 'bold');
+}
+
+function showToast(msg) {
+  state.toast = msg;
+  state.toastAt = performance.now();
+}
+
+function openBetPanel() {
+  if (state.mode !== 'idle' && state.mode !== 'result') return;
+  if (state.money <= 0) { showToast('资金不足，无法下注'); return; }
+  state.mode = 'bet';
+  state.selAmount = null;
+  state.selType = null;
+}
+
+function confirmBet() {
+  if (state.selAmount === null || state.selType === null) {
+    showToast('请选择金额和下注类型');
+    return;
+  }
+  if (state.selAmount > state.money) {
+    showToast('资金不足，无法下注 ¥' + state.selAmount);
+    return;
+  }
+  state.bet = state.selAmount;
+  state.choice = state.selType;
+  state.money -= state.bet; // 下注先扣本金，资金实时刷新
+
+  const target = Math.floor(Math.random() * 37);
+  state.target = target;
+  state.spinStart = performance.now();
+  state.spinDur = 3000 + Math.random() * 1000; // 3-4 秒
+  state.fromAngle = state.ballAngle;
+  let diff = slotAngle(target) - state.fromAngle;
+  diff = ((diff % 360) + 360) % 360;
+  state.toAngle = state.fromAngle + (3 + Math.floor(Math.random() * 3)) * 360 + diff;
+  state.mode = 'spin';
+  playSpinSfx();
+}
+
+function settle() {
+  const num = NUMBERS[state.target];
+  const color = slotColor(state.target);
+  let win = false;
+  if (state.choice === '红') win = color === '红';
+  else if (state.choice === '黑') win = color === '黑';
+  else if (state.choice === '单数') win = num !== 0 && num % 2 === 1;
+  else if (state.choice === '双数') win = num !== 0 && num % 2 === 0;
+
+  let delta = 0;
+  if (win) {
+    delta = state.bet * PAYOUT;
+    state.money += delta;
+    state.resultText = '中奖  +¥' + delta;
+  } else {
+    state.resultText = '未中  -¥' + state.bet;
+  }
+  state.resultSub = '号码 ' + num + ' · ' + color + (color === '绿' ? '（0 通杀）' : (num % 2 === 1 ? ' · 单数' : ' · 双数')) +
+    '   |   下注 ' + state.choice + ' ¥' + state.bet;
+  state.resultAt = performance.now();
+  state.mode = 'result';
+}
+
+function drawTable() {
+  drawImageCover(IMG.table, 0, 0, VW, VH);
+  ctx.fillStyle = 'rgba(20,10,4,0.22)';
+  ctx.fillRect(0, 0, VW, VH);
+}
+
+function drawWheel(now) {
+  const hovered = (state.mode === 'idle' || state.mode === 'result') && state.hover === 'wheel';
+  ctx.save();
+  if (hovered) {
+    ctx.shadowColor = 'rgba(255,220,120,0.85)';
+    ctx.shadowBlur = 32;
+  }
+  ctx.drawImage(IMG.wheel, wheel.x, wheel.y, wheel.w, wheel.h);
+  ctx.restore();
+
+  if (hovered) {
+    ctx.strokeStyle = 'rgba(255,232,150,0.9)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(wheel.cx, wheel.cy, wheel.R * 0.99, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // 小球：滚动中或已停下时显示
+  if (state.mode === 'spin' || state.mode === 'result') {
+    const a = state.ballAngle * Math.PI / 180;
+    const bx = wheel.cx + wheel.trackR * Math.cos(a);
+    const by = wheel.cy + wheel.trackR * Math.sin(a);
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.beginPath(); ctx.arc(bx + 3, by + 4, 11, 0, Math.PI * 2); ctx.fill();
+    ctx.drawImage(IMG.ball, bx - 11, by - 11, 22, 22);
+    ctx.restore();
+  }
+
+  if (state.mode === 'idle' || state.mode === 'result') {
+    text(state.mode === 'result' ? '点击轮盘再来一局' : '点击轮盘下注', wheel.cx, wheel.y + wheel.h + 30, 22, '#ffe7ad', 'center', 'bold');
+  }
+  if (state.mode === 'spin') {
+    text('开奖中…', wheel.cx, wheel.y + wheel.h + 30, 22, '#ffe7ad', 'center', 'bold');
+  }
+
+  // 结果浮层
+  if (state.mode === 'result') {
+    const win = state.resultText.indexOf('中奖') === 0;
+    const bx = wheel.x, by = wheel.y + wheel.h + 52, bw = 340, bh = 92;
+    ctx.fillStyle = 'rgba(24,12,6,0.88)';
+    roundRect(bx, by, bw, bh, 10); ctx.fill();
+    ctx.strokeStyle = win ? '#ffd24a' : '#9a7c5e';
+    ctx.lineWidth = 3; roundRect(bx, by, bw, bh, 10); ctx.stroke();
+    text(state.resultText, bx + bw / 2, by + 32, 26, win ? '#ffd24a' : '#ff9b8a', 'center', 'bold');
+    text(state.resultSub, bx + bw / 2, by + 66, 13, '#f3dfc0', 'center', 'normal');
+  }
+}
+
+function drawFund() {
+  ctx.drawImage(IMG.btn1, fundBox.x, fundBox.y, fundBox.w, fundBox.h);
+  ctx.strokeStyle = '#5a320b';
+  ctx.lineWidth = 3;
+  roundRect(fundBox.x, fundBox.y, fundBox.w, fundBox.h, 6); ctx.stroke();
+  text('资金', fundBox.x + 26, fundBox.y + fundBox.h / 2, 26, '#3a1d08', 'left', 'bold');
+  text('¥' + state.money, fundBox.x + fundBox.w - 24, fundBox.y + fundBox.h / 2, 32, '#2b1204', 'right', 'bold');
+}
+
+function drawBetPanel() {
+  ctx.save();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = 'rgba(0,0,0,0.62)';
+  ctx.fillRect(0, 0, VW, VH);
+  ctx.restore();
+
+  const p = { x: 340, y: 92, w: 600, h: 536 };
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.7)';
+  ctx.shadowBlur = 30;
+  ctx.drawImage(IMG.ui, p.x, p.y, p.w, p.h); // ui.png 铺满弹窗
+  ctx.restore();
+  ctx.fillStyle = 'rgba(12,34,10,0.38)';
+  roundRect(p.x, p.y, p.w, p.h, 12); ctx.fill();
+  ctx.strokeStyle = '#d8b45a';
+  ctx.lineWidth = 5;
+  roundRect(p.x, p.y, p.w, p.h, 12); ctx.stroke();
+
+  text('轮盘下注', p.x + p.w / 2, p.y + 46, 34, '#fffbe6', 'center', 'bold');
+  text('当前资金 ¥' + state.money + '   ·   赔率 1.5 倍', p.x + p.w / 2, p.y + 88, 18, '#e8ffd9', 'center', 'normal');
+
+  // 取消按钮（右上）
+  addButton('close', p.x + p.w - 62, p.y + 18, 44, 44, () => { state.mode = 'idle'; });
+
+  text('选择金额', p.x + 36, p.y + 142, 22, '#fffbe6', 'left', 'bold');
+  const amounts = [100, 200, 500, 1000];
+  amounts.forEach((v, i) => {
+    const x = p.x + 36 + i * 134, y = p.y + 170, w = 120, h = 62;
+    const b = addButton('amt' + v, x, y, w, h, () => { state.selAmount = v; });
+    drawButton(b, String(v), 'yellow', state.selAmount === v);
+  });
+
+  text('选择类型', p.x + 36, p.y + 276, 22, '#fffbe6', 'left', 'bold');
+  const types = [
+    { name: '红', style: 'crimson' },
+    { name: '黑', style: 'black' },
+    { name: '单数', style: 'yellow' },
+    { name: '双数', style: 'yellow' }
+  ];
+  types.forEach((t, i) => {
+    const x = p.x + 36 + i * 134, y = p.y + 304, w = 120, h = 62;
+    const b = addButton('type' + t.name, x, y, w, h, () => { state.selType = t.name; });
+    drawButton(b, t.name, t.style, state.selType === t.name);
+  });
+
+  text('猜中返还下注金额的 1.5 倍；未中扣掉下注金额', p.x + p.w / 2, p.y + 408, 16, '#e6ffda', 'center', 'normal');
+
+  const ok = addButton('ok', p.x + 96, p.y + 444, 190, 62, confirmBet);
+  drawButton(ok, '确定', 'yellow', false);
+  const cancel = addButton('cancel', p.x + 314, p.y + 444, 190, 62, () => { state.mode = 'idle'; });
+  drawButton(cancel, '取消', 'red', false);
+
+  if (state.toast && performance.now() - state.toastAt < 2200) {
+    text(state.toast, p.x + p.w / 2, p.y + p.h - 16, 18, '#ffe07a', 'center', 'bold');
+  }
+}
+
+function drawToast() {
+  if (!state.toast || performance.now() - state.toastAt >= 2200) return;
+  if (state.mode === 'bet') return;
+  ctx.fillStyle = 'rgba(28,14,6,0.88)';
+  roundRect(W / 2 - 170, H - 110, 340, 46, 8); ctx.fill();
+  ctx.strokeStyle = '#d8b45a'; ctx.lineWidth = 2;
+  roundRect(W / 2 - 170, H - 110, 340, 46, 8); ctx.stroke();
+  text(state.toast, W / 2, H - 87, 19, '#ffe07a', 'center', 'bold');
+}
+
+function render(now) {
+  resetButtons();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.clearRect(0, 0, VW, VH);
+  drawTable(); // 桌面按视口 cover 铺满，任意窗口比例无黑边
+
+  ctx.save();
+  ctx.translate(OX, OY);
+  ctx.scale(SCALE, SCALE);
+
+  if (state.mode === 'idle' || state.mode === 'result') {
+    addButton('wheel', wheel.x, wheel.y, wheel.w, wheel.h, openBetPanel);
+  }
+
+  drawWheel(now);
+  drawFund();
+
+  if (state.mode === 'bet') drawBetPanel();
+  drawToast();
+
+  ctx.restore();
+  requestAnimationFrame(render);
+}
+
+function toLogical(e) {
+  const r = canvas.getBoundingClientRect();
+  return {
+    x: (e.clientX - r.left - OX) / SCALE,
+    y: (e.clientY - r.top - OY) / SCALE
+  };
+}
+
+canvas.addEventListener('mousemove', e => {
+  const p = toLogical(e);
+  let h = null;
+  for (const b of buttons) { if (inside(p, b)) { h = b.id; break; } }
+  state.hover = h;
+  canvas.style.cursor = h ? 'pointer' : 'default';
+});
+
+canvas.addEventListener('click', e => {
+  playBgm(); // 首次点击解锁浏览器自动播放限制
+  const p = toLogical(e);
+  // 倒序命中：弹窗按钮优先
+  for (let i = buttons.length - 1; i >= 0; i--) {
+    if (inside(p, buttons[i])) { buttons[i].onClick(); return; }
+  }
+});
+
+function tick() {
+  const now = performance.now();
+  if (state.mode === 'spin') {
+    const t = Math.min(1, (now - state.spinStart) / state.spinDur);
+    const ease = 1 - Math.pow(1 - t, 3);
+    state.ballAngle = state.fromAngle + (state.toAngle - state.fromAngle) * ease;
+    if (t >= 1) {
+      state.ballAngle = slotAngle(state.target);
+      settle();
+    }
+  } else if (state.mode === 'result' && now - state.resultAt > 4000) {
+    state.mode = 'idle';
+  }
+  requestAnimationFrame(tick);
+}
+
+loadImages().then(() => {
+  playBgm();
+  requestAnimationFrame(render);
+  requestAnimationFrame(tick);
+}).catch(err => {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = '#1a0f08'; ctx.fillRect(0, 0, VW, VH);
+  text(err.message, VW / 2, VH / 2, 26, '#ff9b8a', 'center', 'bold');
+});
+</script>
+</body>
+</html>
